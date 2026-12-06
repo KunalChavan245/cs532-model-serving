@@ -136,9 +136,11 @@ Every run line prints `worker cores=...`, reported by each worker process itself
 
 ## Results
 
-> Final numbers and figures are added after the full experiment run.
-> Figures: `results/plots/exp1_batching.png`, `exp2_length_aware.png`,
-> `exp3_load_balancing.png`, `exp4_autoscaling_summary.png`, `exp4_autoscaling_timeseries.png`.
+> **Status:** preliminary results from the *quick* pipeline run (1 repeat per configuration,
+> 10-second runs). The full run (3 repeats, 30–90-second runs) is in progress and will replace
+> this section. All runs use the same laptop: a 14-core / 20-thread Intel hybrid CPU, workers
+> pinned to the efficiency cores (12–19), and the gateway plus load generator on the
+> performance cores (0–11).
 
 ### Profiling: latency vs batch size (milestone)
 
@@ -160,6 +162,61 @@ at all. A single sequence already gives the matrix multiplications one row per t
 so most of the gain batching brings on GPUs is missing, while padding to the longest
 text in the batch adds wasted work. That makes the batch-size cap, and how it is
 chosen, a central question for experiments 1 and 2.
+
+### Experiment 1: batching strategies (SST-2, 1 worker)
+
+![Experiment 1](results/quick/plots/exp1_batching.png)
+
+- **No batching is best for short sentences on this CPU.** It has the lowest latency at
+  low load (p99 ≈ 95 ms vs ≈ 135 ms, since batching waits up to 20 ms for other requests) and the
+  highest SLO attainment near capacity (82% at 20.9 req/s).
+- **Adaptive (AIMD) and fixed batching with a cap of 4 track no-batching closely.**
+- **Fixed and length-aware batching with a cap of 16 are clearly worse:** near capacity their
+  p99 is about twice as high (~1 s vs ~0.5 s at 20.9 req/s), and they fall off earlier. On
+  SST-2 alone, length-aware behaves like fixed, because nearly every sentence lands in the same
+  length bucket.
+- This matches the profile: on CPU, batching adds little for short texts and a large cap hurts.
+  Adaptive batching avoids that harm without being told the right cap.
+
+### Experiment 2: fixed vs length-aware batching (mixed SST-2 + IMDb)
+
+![Experiment 2](results/quick/plots/exp2_length_aware.png)
+
+- **Fixed batching collapses from 4.7 req/s:** p99 rises to 6–20 s, SLO attainment drops to 0%,
+  and **60–68% of computed token slots are padding**.
+- **Length-aware batching keeps padding waste at ≤ 14%** and matches no batching (100% SLO
+  attainment) up to 6.5 req/s.
+- No batching remains best overall, since long sequences gain nothing from batching on CPU.
+
+### Experiment 3: load balancing with heterogeneous workers (4 / 2 / 1 threads)
+
+![Experiment 3](results/quick/plots/exp3_load_balancing.png)
+
+- **Round robin is far worse below saturation:** p99 of 1.4–6.5 s vs 0.25–0.5 s, and
+  57–71% SLO attainment vs 88–99%. It sends a third of all traffic to the 1-thread worker.
+- **JSQ and power-of-two choices perform almost identically:** with three workers, sampling
+  two is nearly the same as checking all of them.
+- **Past total capacity (83 req/s), round robin scores higher** (33% vs ≈ 10%). JSQ spreads
+  the backlog evenly, so every queue grows and nearly every request misses the SLO, while round
+  robin in effect gives up on the slow worker's share and the fast workers keep meeting it.
+  Beyond capacity, routing alone cannot help: that calls for admission control or load shedding.
+
+### Experiment 4: autoscaling under bursty traffic
+
+![Experiment 4 summary](results/quick/plots/exp4_autoscaling_summary.png)
+![Experiment 4 time series](results/quick/plots/exp4_autoscaling_timeseries.png)
+
+| | p95 (ms) | SLO attainment | Cost (core-s / 1k req) |
+|---|---:|---:|---:|
+| static 1 worker | 2,281 | 9% | 101 |
+| autoscaled 1→4 | 2,398 | 11% | 162 |
+| static 4 workers | 105 | 100% | 405 |
+
+**Not yet meaningful in the quick run.** Quick mode squeezes the 90-second traffic pattern into
+10 s, so the burst lasts only about 4 s. The autoscaler reacted at 3.2 s, but the new worker took
+about 6 s to load the model and was ready only after the burst ended. Autoscaled therefore matches
+static 1-worker on latency at a higher cost. The full run's 36-second burst gives the autoscaler
+time to act, and then worker cold-start time becomes part of the measured result.
 
 ---
 

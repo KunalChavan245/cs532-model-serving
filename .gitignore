@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Hugging Face cache (if HF_HOME points inside the repo)
+.hf_cache/
+
+# Large inputs: download locally (see RUNNING.md)
+data/
+
+# Bulky / machine-specific run output. Commit summary.csv, plots/ and profile.csv for the report.
+results/raw/
+results/logs/
+quick_run.log
+*.log
+serving-*.out
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/

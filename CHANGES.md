@@ -41,3 +41,7 @@ batching only hurts (5.7 req/s at batch 1 → 1.8 at batch ≥ 4, every batch pa
 - exp1: added `fixed_bs4` (fixed batching, cap 4) next to `fixed` (cap 16) — hand-tuned cap vs AIMD.
 - exp2: SLO 400 → 1000 ms (a single 512-token review takes ~550 ms on an E-core).
 - exp3: batch cap 8 → 4, so latency differences come from routing rather than oversized batches.
+- Run order: repeats are now the outer loop within each experiment, with configs shuffled per round
+  (fixed seed), so slow drift such as a laptop warming up is spread over all strategies instead of
+  landing on whichever runs last. Results are saved after every run.
+- exp1 plot adds throughput and average batch size panels.

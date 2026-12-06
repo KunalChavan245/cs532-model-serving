@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -282,8 +283,7 @@ def main() -> None:
     gateway_url = f"http://127.0.0.1:{args.port}"
     default_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
 
-    for exp in suite:
-        group, label = exp["exp_group"], exp["label"]
+    def prepare(exp: Dict[str, Any]):
         gw_cfg = dict(exp["gateway_cfg"])
         if args.model:
             gw_cfg["model_name"] = args.model
@@ -293,8 +293,11 @@ def main() -> None:
         load_cfg = dict(exp["load_cfg"])
         if args.quick:
             load_cfg["duration_s"] = 10.0
-        rate = load_cfg["base_rps"]
-        print(f"\n=== {group} | {label} | {rate} rps ===")
+        return gw_cfg, load_cfg
+
+    # Core-count check once per config
+    for exp in suite:
+        gw_cfg, _ = prepare(exp)
         max_workers = gw_cfg.get("max_workers", 1) if gw_cfg.get("autoscaler_enabled") else 1
         peak_threads = max(sum(gw_cfg["worker_threads"]),
                            max_workers * gw_cfg.get("default_worker_threads", 2))
@@ -304,49 +307,68 @@ def main() -> None:
             cores_needed = peak_threads + len(gw_cfg.get("reserved_cpus", [0]))
             cores_have = n_cores
         if cores_have < cores_needed:
-            print(f"  WARNING: this config wants {cores_needed} worker cores, you have {cores_have}. "
-                  "Workers will share cores, so results measure CPU contention, not the policy.")
-        if args.dry_run:
-            continue
+            print(f"  WARNING: {exp['exp_group']} | {exp['label']} wants {cores_needed} worker cores, "
+                  f"you have {cores_have}. Workers will share cores, so results measure CPU "
+                  "contention, not the policy.")
+    if args.dry_run:
+        return
 
-        # Keep the load generator off the worker cores when workers are pinned
-        if default_affinity is not None and not args.dry_run:
-            reserved = resolve_reserved_cpus(gw_cfg.get("reserved_cpus", [0]), sorted(default_affinity))
-            os.sched_setaffinity(0, set(reserved) if gw_cfg.get("pin_cpus") else default_affinity)
-
+    # CHANGED: run order. Repeats are the OUTER loop within each experiment group, and the
+    # configs are shuffled (fixed seed) inside every round. Running a config's 3 repeats back to
+    # back, strategy after strategy, lets slow drift (a laptop heating up, background activity)
+    # land on whichever strategy happens to run last. Interleaving spreads drift over all
+    # strategies, and the error bars then include it.
+    groups = list(dict.fromkeys(e["exp_group"] for e in suite))
+    total = len(suite) * runs
+    done = 0
+    for group in groups:
+        group_exps = [e for e in suite if e["exp_group"] == group]
         for run_idx in range(1, runs + 1):
-            print(f"  Run {run_idx}/{runs}...", end=" ", flush=True)
-            tag = f"{group}__{label}__{rate}rps__run{run_idx}"
-            # FIX: fresh gateway for EVERY run. Reusing one gateway across the 3 repeats leaked
-            # state: workers added by the autoscaler in run 1 were still there in runs 2-3, the
-            # AIMD batch size carried over, and the recent-latency window was not reset.
-            proc = start_gateway(gw_cfg, port=args.port, log_path=os.path.join(LOG_DIR, tag + ".log"))
-            try:
-                res = asyncio.run(
-                    run_load_test(gateway_url=gateway_url, seed=42 + run_idx, **load_cfg)
+            order = list(group_exps)
+            random.Random(1000 * run_idx + len(group)).shuffle(order)
+            for exp in order:
+                done += 1
+                label = exp["label"]
+                gw_cfg, load_cfg = prepare(exp)
+                rate = load_cfg["base_rps"]
+                print(f"[{done}/{total}] {group} | {label} | {rate} rps | run {run_idx}/{runs} ...",
+                      end=" ", flush=True)
+
+                # Keep the load generator off the worker cores when workers are pinned
+                if default_affinity is not None:
+                    reserved = resolve_reserved_cpus(gw_cfg.get("reserved_cpus", [0]),
+                                                     sorted(default_affinity))
+                    os.sched_setaffinity(0, set(reserved) if gw_cfg.get("pin_cpus") else default_affinity)
+
+                tag = f"{group}__{label}__{rate}rps__run{run_idx}"
+                # Fresh gateway for EVERY run, so no state (autoscaled workers, AIMD batch size,
+                # latency window) leaks between repeats.
+                proc = start_gateway(gw_cfg, port=args.port, log_path=os.path.join(LOG_DIR, tag + ".log"))
+                try:
+                    res = asyncio.run(
+                        run_load_test(gateway_url=gateway_url, seed=42 + run_idx, **load_cfg)
+                    )
+                finally:
+                    stop_gateway(proc)
+                    time.sleep(1.0)  # Allow OS ports/memory to settle
+
+                summary = res["summary"]
+                summary.update({"exp_group": group, "label": label, "target_rps": rate,
+                                "run": run_idx, "slo_ms": load_cfg["slo_latency_ms"]})
+                all_rows.append(summary)
+                with open(os.path.join(RAW_DIR, tag + ".json"), "w") as f:
+                    json.dump(res, f)
+
+                print(
+                    f"thr={summary['throughput_rps']} goodput={summary['goodput_rps']} | "
+                    f"p50={summary['p50_ms']}ms p99={summary['p99_ms']}ms | "
+                    f"SLO={summary['slo_attainment_pct']}% | bs={summary['avg_batch_size']} | "
+                    f"err={summary['errors']} lag={summary['max_send_lag_ms']}ms | "
+                    f"worker cores={_worker_cores(res)}"
                 )
-            finally:
-                stop_gateway(proc)
-                time.sleep(1.0)  # Allow OS ports/memory to settle
-
-            summary = res["summary"]
-            summary.update({"exp_group": group, "label": label, "target_rps": rate, "run": run_idx,
-                            "slo_ms": load_cfg["slo_latency_ms"]})
-            all_rows.append(summary)
-            with open(os.path.join(RAW_DIR, tag + ".json"), "w") as f:
-                json.dump(res, f)
-
-            print(
-                f"thr={summary['throughput_rps']} goodput={summary['goodput_rps']} | "
-                f"p50={summary['p50_ms']}ms p99={summary['p99_ms']}ms | "
-                f"SLO={summary['slo_attainment_pct']}% | bs={summary['avg_batch_size']} | "
-                f"err={summary['errors']} lag={summary['max_send_lag_ms']}ms | "
-                f"worker cores={_worker_cores(res)}"
-            )
-
-        # Save incrementally so a crash late in the suite doesn't lose everything.
-        # With --only, rows from other experiment groups already in summary.csv are kept.
-        _save_summary(all_rows, replace_groups={e["exp_group"] for e in suite})
+                # Save after every run so a crash late in the suite loses nothing.
+                # With --only, rows from other experiment groups already in summary.csv are kept.
+                _save_summary(all_rows, replace_groups={e["exp_group"] for e in suite})
 
     print(f"\nSaved aggregated results to {os.path.join(RESULTS_DIR, 'summary.csv')}")
 

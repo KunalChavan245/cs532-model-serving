@@ -61,10 +61,22 @@ def _plot_sweep(df: pd.DataFrame, group: str, title: str, out_file: str) -> None
     panels = [("p99_ms", "p99 latency (ms, log scale)"),
               ("goodput_rps", "Goodput (req/s meeting SLO)"),
               ("slo_attainment_pct", "SLO attainment (%)")]
+    if group == "exp1_batching":
+        # NEW: these two explain the other three -- where each strategy's capacity tops out,
+        # and how big its batches actually got
+        panels += [("throughput_rps", "Throughput (req/s completed)"),
+                   ("avg_batch_size", "Average batch size")]
     if group == "exp2_length_aware" and "padding_waste_frac" in sub:
         panels.append(("padding_waste_frac", "Padding waste (share of token slots)"))
+    panels = [(c, n) for c, n in panels if c in sub.columns]
 
-    fig, axes = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.0))
+    ncols = 3 if len(panels) > 4 else len(panels)
+    nrows = int(np.ceil(len(panels) / ncols))
+    fig, grid = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 4.0 * nrows), squeeze=False)
+    axes = grid.ravel()
+    for ax in axes[len(panels):]:
+        ax.set_visible(False)
+    axes = axes[: len(panels)]
     fig.suptitle(title, fontsize=12, fontweight="bold", color=INK)
     for label in _labels_in_order(sub, group):
         g = sub[sub["label"] == label].groupby("target_rps")
@@ -85,10 +97,10 @@ def _plot_sweep(df: pd.DataFrame, group: str, title: str, out_file: str) -> None
             ax.annotate(f"SLO {slo:.0f} ms", xy=(0.98, slo), xycoords=("axes fraction", "data"),
                         xytext=(0, 4), textcoords="offset points", color=INK_2, fontsize=9,
                         ha="right")
-        if col == "goodput_rps":
+        if col in ("goodput_rps", "throughput_rps"):
             lim = max(sub["target_rps"].max(), 1.0)
             ax.plot([0, lim], [0, lim], color=INK_2, linestyle=":", linewidth=1.2)
-            ax.annotate("goodput = offered", xy=(lim, lim), xytext=(-8, 0),
+            ax.annotate(f"{col.split('_')[0]} = offered", xy=(lim, lim), xytext=(-8, 0),
                         textcoords="offset points", ha="right", va="top", color=INK_2, fontsize=9)
         if col == "slo_attainment_pct":
             ax.set_ylim(0, 105)

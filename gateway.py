@@ -601,4 +601,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     # Pass the app object (not "gateway:app") so the module isn't imported a second time
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    # FIX: keep idle connections open longer than the client keeps them (httpx: 5 s by default,
+    # load generator: 2 s). With both at 5 s, the client occasionally reused a connection at the
+    # instant the server closed it -> httpx.ReadError (crashed the full run at 65/177).
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", timeout_keep_alive=30)

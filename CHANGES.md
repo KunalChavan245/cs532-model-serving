@@ -45,3 +45,7 @@ batching only hurts (5.7 req/s at batch 1 → 1.8 at batch ≥ 4, every batch pa
   (fixed seed), so slow drift such as a laptop warming up is spread over all strategies instead of
   landing on whichever runs last. Results are saved after every run.
 - exp1 plot adds throughput and average batch size panels.
+- Robustness for long runs: gateway keeps idle connections 30 s (client 2 s), removing a keep-alive
+  race that crashed one full run; /metrics calls use a fresh connection with retries; a failed run
+  is retried once and then skipped instead of aborting the suite; `--resume` continues an
+  interrupted suite, skipping runs that already have results.

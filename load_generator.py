@@ -159,6 +159,20 @@ def _load_azure_arrivals(
     return arrivals
 
 
+async def _with_retries(call, gateway_url: str, attempts: int = 4) -> httpx.Response:
+    """Control-plane request (/metrics, /metrics/reset) on a fresh client, retried on transport
+    errors. NEW: one dropped connection used to abort the whole multi-hour suite."""
+    last_exc: Optional[Exception] = None
+    for i in range(attempts):
+        try:
+            async with httpx.AsyncClient(base_url=gateway_url, timeout=30.0) as c:
+                return await call(c)
+        except httpx.TransportError as exc:
+            last_exc = exc
+            await asyncio.sleep(0.5 * (i + 1))
+    raise RuntimeError(f"gateway control request failed {attempts}x: {last_exc!r}")
+
+
 def summarize(
     records: List[Dict[str, Any]],
     slo_latency_ms: float,
@@ -226,12 +240,14 @@ async def run_load_test(
         azure_offset_s=azure_offset_s,
     )
 
-    limits = httpx.Limits(max_connections=512, max_keepalive_connections=256)
+    # keepalive_expiry < the gateway's timeout_keep_alive (30 s): the client drops idle connections
+    # first, so it never reuses one the server is closing
+    limits = httpx.Limits(max_connections=512, max_keepalive_connections=256, keepalive_expiry=2.0)
     records: List[Dict[str, Any]] = []
 
     async with httpx.AsyncClient(base_url=gateway_url, limits=limits, timeout=90.0) as client:
         # Reset gateway counters before test starts
-        await client.post("/metrics/reset")
+        await _with_retries(lambda c: c.post("/metrics/reset"), gateway_url)
 
         t0 = time.perf_counter()
 
@@ -278,9 +294,9 @@ async def run_load_test(
         await asyncio.gather(*tasks)
         total_elapsed_s = time.perf_counter() - t0
 
-        # Fetch server-side CPU, cost, and autoscaling metrics
-        metrics_resp = await client.get("/metrics")
-        gateway_metrics = metrics_resp.json() if metrics_resp.status_code == 200 else {}
+    # Fetch server-side CPU, cost, and autoscaling metrics on a FRESH connection, with retries
+    metrics_resp = await _with_retries(lambda c: c.get("/metrics"), gateway_url)
+    gateway_metrics = metrics_resp.json() if metrics_resp.status_code == 200 else {}
 
     summary = summarize(records, slo_latency_ms, window_s=duration_s, warmup_s=warmup_s)
     cpu_core_s = gateway_metrics.get("cpu_core_seconds", 0.0)

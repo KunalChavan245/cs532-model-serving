@@ -241,6 +241,9 @@ def main() -> None:
                              "(the E-cores on a hybrid Intel CPU). Use the same cores for profile_model.py --cpus")
     parser.add_argument("--gateway-cpus", default=None,
                         help="Cores for gateway + load generator, e.g. '0-11' (default: cores not in --worker-cpus)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continue an interrupted suite: keep results/summary.csv and skip every "
+                             "run that already has results/raw/<tag>.json")
     parser.add_argument("--dry-run", action="store_true",
                         help="Print the configs, core warnings and a time estimate, then exit")
     parser.add_argument("--model", default=None, help="Override model name/path for all experiments")
@@ -321,6 +324,17 @@ def main() -> None:
     groups = list(dict.fromkeys(e["exp_group"] for e in suite))
     total = len(suite) * runs
     done = 0
+    failed: List[str] = []
+    summary_path = os.path.join(RESULTS_DIR, "summary.csv")
+    if args.resume and os.path.exists(summary_path):
+        # NEW: keep finished runs of these groups (only those whose raw file exists)
+        old_df = pd.read_csv(summary_path)
+        keep = old_df[old_df["exp_group"].isin(groups)]
+        keep = keep[[os.path.exists(os.path.join(
+            RAW_DIR, f"{g}__{l}__{t}rps__run{int(k)}.json"))
+            for g, l, t, k in zip(keep["exp_group"], keep["label"], keep["target_rps"], keep["run"])]]
+        all_rows = keep.to_dict("records")
+        print(f"Resuming: {len(all_rows)} finished runs kept, they will be skipped")
     for group in groups:
         group_exps = [e for e in suite if e["exp_group"] == group]
         for run_idx in range(1, runs + 1):
@@ -341,16 +355,33 @@ def main() -> None:
                     os.sched_setaffinity(0, set(reserved) if gw_cfg.get("pin_cpus") else default_affinity)
 
                 tag = f"{group}__{label}__{rate}rps__run{run_idx}"
+                if args.resume and os.path.exists(os.path.join(RAW_DIR, tag + ".json")):
+                    print("already done, skipped")
+                    continue
                 # Fresh gateway for EVERY run, so no state (autoscaled workers, AIMD batch size,
                 # latency window) leaks between repeats.
-                proc = start_gateway(gw_cfg, port=args.port, log_path=os.path.join(LOG_DIR, tag + ".log"))
-                try:
-                    res = asyncio.run(
-                        run_load_test(gateway_url=gateway_url, seed=42 + run_idx, **load_cfg)
-                    )
-                finally:
-                    stop_gateway(proc)
-                    time.sleep(1.0)  # Allow OS ports/memory to settle
+                # NEW: a run that crashes is retried once with a new gateway; if it fails again it
+                # is logged and skipped, instead of aborting the whole suite.
+                res = None
+                for attempt in (1, 2):
+                    proc = None
+                    try:
+                        proc = start_gateway(gw_cfg, port=args.port,
+                                             log_path=os.path.join(LOG_DIR, tag + ".log"))
+                        res = asyncio.run(
+                            run_load_test(gateway_url=gateway_url, seed=42 + run_idx, **load_cfg)
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"\n    attempt {attempt} failed: {type(exc).__name__}: {exc}"
+                              + (" -> retrying" if attempt == 1 else " -> skipped"), flush=True)
+                    finally:
+                        if proc is not None:
+                            stop_gateway(proc)
+                        time.sleep(1.0)  # Allow OS ports/memory to settle
+                if res is None:
+                    failed.append(tag)
+                    continue
 
                 summary = res["summary"]
                 summary.update({"exp_group": group, "label": label, "target_rps": rate,
@@ -371,6 +402,10 @@ def main() -> None:
                 _save_summary(all_rows, replace_groups={e["exp_group"] for e in suite})
 
     print(f"\nSaved aggregated results to {os.path.join(RESULTS_DIR, 'summary.csv')}")
+    if failed:
+        print(f"{len(failed)} run(s) failed twice and were skipped (re-run with --resume to retry them):")
+        for t in failed:
+            print("   ", t)
 
 
 if __name__ == "__main__":

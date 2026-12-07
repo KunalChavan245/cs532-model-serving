@@ -49,3 +49,4 @@ batching only hurts (5.7 req/s at batch 1 → 1.8 at batch ≥ 4, every batch pa
   race that crashed one full run; /metrics calls use a fresh connection with retries; a failed run
   is retried once and then skipped instead of aborting the suite; `--resume` continues an
   interrupted suite, skipping runs that already have results.
+- Plots mark client-limited points (load generator > 1 s behind schedule) with hollow markers.

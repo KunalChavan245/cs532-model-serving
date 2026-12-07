@@ -136,11 +136,25 @@ Every run line prints `worker cores=...`, reported by each worker process itself
 
 ## Results
 
-> **Status:** preliminary results from the *quick* pipeline run (1 repeat per configuration,
-> 10-second runs). The full run (3 repeats, 30–90-second runs) is in progress and will replace
-> this section. All runs use the same laptop: a 14-core / 20-thread Intel hybrid CPU, workers
-> pinned to the efficiency cores (12–19), and the gateway plus load generator on the
-> performance cores (0–11).
+> **Setup:** all runs on one laptop: a 14-core / 20-thread Intel hybrid CPU, with workers pinned
+> to the efficiency cores (12–19) and the gateway plus load generator on the performance cores
+> (0–11). 177 runs in total: 59 configurations × 3 repeats, each repeat with a fresh gateway.
+> Repeats run in interleaved, shuffled rounds, and every strategy gets the same random arrivals
+> in a given repeat, so comparisons within a repeat are paired. Plots show mean ± 1 std.
+> Raw numbers: [`results/summary.csv`](results/summary.csv).
+
+### Key findings
+
+1. **On CPU, batching barely helps short texts and hurts long ones.** Small batches gain about
+   2% throughput; batches of 16 lose 14%, because padding fills 43% of the computed tokens.
+   No batching gives the best latency. Adaptive (AIMD) batching settles near the best batch
+   size without being told it.
+2. **Mixing short and long texts makes fixed batching collapse, and it can tip into an
+   unrecoverable state.** Length-aware batching cuts padding waste from 38–65% to 2–23%.
+3. **Round robin falls apart with unequal workers.** JSQ and power-of-two choices keep
+   90–99% of requests within the latency target where round robin manages 65–69%.
+4. **Autoscaling closes about 74% of the gap to an always-on 4-worker pool at about half its
+   cost.** Worker cold start (about 6 s) plus the cooldown between scale-ups limits the rest.
 
 ### Profiling: latency vs batch size (milestone)
 
@@ -165,58 +179,106 @@ chosen, a central question for experiments 1 and 2.
 
 ### Experiment 1: batching strategies (SST-2, 1 worker)
 
-![Experiment 1](results/quick/plots/exp1_batching.png)
+![Experiment 1](results/plots/exp1_batching.png)
 
-- **No batching is best for short sentences on this CPU.** It has the lowest latency at
-  low load (p99 ≈ 95 ms vs ≈ 135 ms, since batching waits up to 20 ms for other requests) and the
-  highest SLO attainment near capacity (82% at 20.9 req/s).
-- **Adaptive (AIMD) and fixed batching with a cap of 4 track no-batching closely.**
-- **Fixed and length-aware batching with a cap of 16 are clearly worse:** near capacity their
-  p99 is about twice as high (~1 s vs ~0.5 s at 20.9 req/s), and they fall off earlier. On
-  SST-2 alone, length-aware behaves like fixed, because nearly every sentence lands in the same
-  length bucket.
-- This matches the profile: on CPU, batching adds little for short texts and a large cap hurts.
-  Adaptive batching avoids that harm without being told the right cap.
+| Strategy | Throughput ceiling | Batch size under load | Within SLO at 20.9 req/s | p50 at 7 req/s | Padding waste |
+|---|---:|---:|---:|---:|---:|
+| none | 26.5 req/s | 1 | **90.7%** | **44 ms** | 0% |
+| adaptive (AIMD) | **27.1 req/s** | ~3.7 | 83.3% | 66 ms | 29% |
+| fixed, cap 4 | 26.8 req/s | 4 | 79.5% | 66 ms | 31% |
+| fixed, cap 16 | 22.9 req/s | 16 | 73.1% | 66 ms | 43% |
+| length-aware, cap 16 | 23.1 req/s | 16 | 72.4% | 66 ms | 43% |
 
-### Experiment 2: fixed vs length-aware batching (mixed SST-2 + IMDb)
+- **Small batches add only ~2% throughput; batches of 16 lose 14%.** This matches the profile:
+  short sequences already use the CPU's matrix units well at batch size 1, so padding to the
+  longest sentence in a batch costs more than batching saves.
+- **No batching has the lowest latency at every load.** Batching costs ~22 ms at low load,
+  since a request waits up to 20 ms for others to join it.
+- **The ranking at 20.9 req/s (none > adaptive > fixed-4 > fixed-16 ≈ length-aware) is the same
+  in all three repeats.** Absolute values differ between repeats because the random arrival
+  count differs (22.0, 21.5 and 19.75 req/s realised for a 20.9 target), and near capacity
+  small rate changes matter a lot.
+- **Adaptive batching avoided the large-batch penalty on its own**, settling at ~3.7 requests,
+  next to the hand-tuned cap of 4.
+- On SST-2 alone, length-aware behaves like fixed: almost every sentence falls in the same
+  length bucket. Experiment 2 is where it matters.
 
-![Experiment 2](results/quick/plots/exp2_length_aware.png)
+### Experiment 2: fixed vs length-aware batching (mixed SST-2 + IMDb, SLO 1 s)
 
-- **Fixed batching collapses from 4.7 req/s:** p99 rises to 6–20 s, SLO attainment drops to 0%,
-  and **60–68% of computed token slots are padding**.
-- **Length-aware batching keeps padding waste at ≤ 14%** and matches no batching (100% SLO
-  attainment) up to 6.5 req/s.
-- No batching remains best overall, since long sequences gain nothing from batching on CPU.
+![Experiment 2](results/plots/exp2_length_aware.png)
+
+| Within SLO | 3.0 req/s | 4.7 req/s | 6.5 req/s | 8.3 req/s | Padding waste |
+|---|---:|---:|---:|---:|---:|
+| none | **99.3%** | **94.3%** | 32.2% | 15.6% | 0% |
+| length-aware | 97.8% | 84.2% | 25.3% | 9.8% | 2–23% |
+| fixed | 50.1% (92 / 0 / 58) | 0% | 0% | 0% | 38–65% |
+
+- **Fixed batching wastes 38–65% of compute on padding and fails from 4.7 req/s**, with request
+  timeouts at 6.5 and 8.3 req/s.
+- **Length-aware batching keeps padding at 2–23%** and stays close to no batching below capacity.
+- **No batching is still best**, since long sequences gain nothing from batching on CPU.
+- **Fixed batching is bistable.** At just 3 req/s the three repeats scored 92%, 0% and 58%. Once
+  one batch contains a long review it takes ~3.6 s; ~10 new requests arrive meanwhile, so the
+  next batch is full, and full batches serve only ~1.8 req/s, less than the 3 req/s arriving.
+  The system never recovers: repeat 2 locked into full batches (average 7.8), repeat 1 never
+  tipped (1.4). Length-aware's long-text bucket shows the same at 6.5 req/s (59% / 3% / 14%).
+  This is a metastable failure, not measurement noise.
 
 ### Experiment 3: load balancing with heterogeneous workers (4 / 2 / 1 threads)
 
-![Experiment 3](results/quick/plots/exp3_load_balancing.png)
+![Experiment 3](results/plots/exp3_load_balancing.png)
 
-- **Round robin is far worse below saturation:** p99 of 1.4–6.5 s vs 0.25–0.5 s, and
-  57–71% SLO attainment vs 88–99%. It sends a third of all traffic to the 1-thread worker.
-- **JSQ and power-of-two choices perform almost identically:** with three workers, sampling
-  two is nearly the same as checking all of them.
-- **Past total capacity (83 req/s), round robin scores higher** (33% vs ≈ 10%). JSQ spreads
-  the backlog evenly, so every queue grows and nearly every request misses the SLO, while round
-  robin in effect gives up on the slow worker's share and the fast workers keep meeting it.
-  Beyond capacity, routing alone cannot help: that calls for admission control or load shedding.
+| | 41.7 req/s | 62.6 req/s | 83.4 req/s (past capacity) |
+|---|---:|---:|---:|
+| JSQ | **98.8%** (p99 0.25 s) | **93.3%** (p99 0.41 s) | 8.0%, throughput 80.3 req/s |
+| power of two | 98.3% (p99 0.28 s) | 89.9% (p99 0.49 s) | 5.5%, throughput 79.7 req/s |
+| round robin | 68.7% (p99 3.0 s) | 65.1% (p99 17.8 s) | 32.3%, throughput 65.1 req/s |
+
+- **Round robin is far worse below capacity.** It sends a third of all traffic to the 1-thread
+  worker, which falls behind. Spread between repeats is only 1–3 points, so this is solid.
+- **JSQ and power of two are nearly equal;** with three workers, sampling two is almost the
+  same as checking all three. JSQ pulls slightly ahead as load rises.
+- **Total capacity is ~80 req/s**, about 2.9× one 2-thread worker, consistent with 7 cores.
+- **Past capacity, round robin's higher SLO score is misleading.** JSQ completes more requests
+  (80 vs 65 req/s) but spreads the delay so evenly that almost every request is a little late.
+  Round robin abandons the slow worker's share (p99 33 s) while the fast workers stay on time.
+  Beyond capacity, routing cannot help; admission control or load shedding is needed.
 
 ### Experiment 4: autoscaling under bursty traffic
 
-![Experiment 4 summary](results/quick/plots/exp4_autoscaling_summary.png)
-![Experiment 4 time series](results/quick/plots/exp4_autoscaling_timeseries.png)
+![Experiment 4 summary](results/plots/exp4_autoscaling_summary.png)
+![Experiment 4 time series](results/plots/exp4_autoscaling_timeseries.png)
 
-| | p95 (ms) | SLO attainment | Cost (core-s / 1k req) |
+| | Within SLO | p95 | Cost (core-s per 1k requests) |
 |---|---:|---:|---:|
-| static 1 worker | 2,281 | 9% | 101 |
-| autoscaled 1→4 | 2,398 | 11% | 162 |
-| static 4 workers | 105 | 100% | 405 |
+| static 1 worker | 10.7 ± 0.8% | 23.1 s | 93 |
+| autoscaled 1→4 | 76.8 ± 18.6% | 2.2 s | 182 |
+| static 4 workers | 100% | 109 ms | 353 |
 
-**Not yet meaningful in the quick run.** Quick mode squeezes the 90-second traffic pattern into
-10 s, so the burst lasts only about 4 s. The autoscaler reacted at 3.2 s, but the new worker took
-about 6 s to load the model and was ready only after the burst ended. Autoscaled therefore matches
-static 1-worker on latency at a higher cost. The full run's 36-second burst gives the autoscaler
-time to act, and then worker cold-start time becomes part of the measured result.
+- **Autoscaling recovers ~74% of the SLO gap at about half the cost of four always-on workers.**
+- The time series (repeat 1) shows the mechanics. The burst starts at 27 s. The autoscaler adds a
+  worker at 27, 35 and 43 s (one per 8 s cooldown), and each takes ~6 s to load the model. The
+  queue peaks near 147 requests at 33 s and drains by 44 s; latency is back under the SLO by
+  ~48 s. The fourth worker arrives after the queue has cleared and is removed at 53 s, and the
+  pool returns to one worker after the burst.
+- **Reaction delay (detection + cold start + cooldown) is what costs SLO attainment.** The spread
+  between repeats (63%, 98%, 70%) fits this: the best repeat also cost the most (412 vs 342 and
+  358 core-seconds), consistent with a worker coming up earlier relative to the burst.
+  Scaling by more than one worker when the queue is deep, or keeping a warm spare, are natural
+  improvements.
+
+### Limitations
+
+- **Client-limited points.** At experiment 1's highest rate (55.6 req/s, 2× capacity), and in one
+  length-aware run at 41.7 req/s, the load generator fell 3–20 s behind schedule. Those points
+  (hollow markers) understate server throughput and are excluded from the throughput claims.
+  All strategies have already failed at those rates, so no conclusion depends on them.
+- **Hardware-specific.** Results are for laptop efficiency cores; on GPUs, batching behaves very
+  differently.
+- **Three repeats** are enough for experiments 1–3 but leave experiment 4's autoscaled result
+  with a wide spread.
+- The Azure Functions trace variant of experiment 4 is implemented
+  (`--only exp4_autoscaling_azure --azure-csv ...`) but was not part of this run.
 
 ---
 

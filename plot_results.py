@@ -32,6 +32,8 @@ ORDER = {
     "exp4_autoscaling_azure": ["static_1w", "autoscaled_1to4w", "static_4w"],
 }
 INK, INK_2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+# A point whose load generator fell this far behind schedule measures the client, not the server
+CLIENT_LAG_LIMIT_MS = 1000.0
 
 plt.rcParams.update({
     "axes.edgecolor": INK_2, "axes.labelcolor": INK, "xtick.color": INK_2, "ytick.color": INK_2,
@@ -78,6 +80,7 @@ def _plot_sweep(df: pd.DataFrame, group: str, title: str, out_file: str) -> None
         ax.set_visible(False)
     axes = axes[: len(panels)]
     fig.suptitle(title, fontsize=12, fontweight="bold", color=INK)
+    client_limited = False
     for label in _labels_in_order(sub, group):
         g = sub[sub["label"] == label].groupby("target_rps")
         color, marker = _style(group, label)
@@ -87,6 +90,13 @@ def _plot_sweep(df: pd.DataFrame, group: str, title: str, out_file: str) -> None
             std = g[col].std().reindex(x).fillna(0.0).to_numpy()
             ax.errorbar(x, mean, yerr=std, color=color, marker=marker, markersize=6,
                         linewidth=2, capsize=3, label=label)
+            if "max_send_lag_ms" in sub.columns:
+                # NEW: hollow marker = client-limited point (load generator fell > 1 s behind)
+                bad = g["max_send_lag_ms"].mean().reindex(x).to_numpy() > CLIENT_LAG_LIMIT_MS
+                if bad.any():
+                    client_limited = True
+                    ax.scatter(x[bad], mean[bad], s=48, marker=marker, facecolor="white",
+                               edgecolor=color, linewidth=1.8, zorder=5)
 
     for ax, (col, name) in zip(axes, panels):
         ax.set_title(name, color=INK)
@@ -106,6 +116,11 @@ def _plot_sweep(df: pd.DataFrame, group: str, title: str, out_file: str) -> None
             ax.set_ylim(0, 105)
     axes[0].legend(loc="upper left")
     plt.tight_layout()
+    if client_limited:
+        fig.text(0.01, 0.003, "Hollow markers: the load generator fell more than 1 s behind schedule "
+                 "(client-limited), so these points understate server throughput.",
+                 color=INK_2, fontsize=9, ha="left", va="bottom")
+        plt.subplots_adjust(bottom=0.12 if len(axes) <= 4 else 0.1)
     plt.savefig(os.path.join(PLOTS_DIR, out_file), dpi=180)
     plt.close()
     print(f"Generated {out_file}")

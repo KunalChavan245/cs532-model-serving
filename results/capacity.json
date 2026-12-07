@@ -1,0 +1,10 @@
+{
+  "sst2_capacity_rps": 27.8,
+  "mixed_capacity_rps": 5.9,
+  "threads": 2,
+  "cpus": [
+    12,
+    13
+  ],
+  "model": "distilbert-base-uncased-finetuned-sst-2-english"
+}

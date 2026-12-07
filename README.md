@@ -300,6 +300,6 @@ throughput-latency trade-off it navigates.
 
 <!-- Add team member names and roles -->
 - Kunal Chavan
-- _teammate_
-- _teammate_
-- _teammate_
+- Tanmay Mahajan
+- Rohan Mali
+- Aditi Pathak

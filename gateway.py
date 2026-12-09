@@ -146,6 +146,8 @@ class ServingEngine:
         self.cpu_used_core_seconds: float = 0.0     # NEW: measured CPU actually used
         self.instance_seconds: float = 0.0
         self._arrivals_since_sample: int = 0
+        self.total_arrived: int = 0     # NEW (demo /status): requests received since reset
+        self.total_completed: int = 0   # NEW (demo /status): requests answered since reset
 
         self._running: bool = False
         self._tasks: List[asyncio.Task] = []
@@ -307,6 +309,7 @@ class ServingEngine:
             future=loop.create_future(),
         )
         self._arrivals_since_sample += 1
+        self.total_arrived += 1
 
         worker = self.load_balancer.select_worker(list(self.workers.values()), self._worker_load)
         while worker is None:  # every worker is booting/draining (rare; e.g. right at startup)
@@ -395,6 +398,7 @@ class ServingEngine:
                 batcher.record_batch_latency(msg["inference_ms"], msg["batch_size"])
 
             now = time.perf_counter()
+            self.total_completed += len(requests)
             self.batch_log.append({
                 "t": time.time(),
                 "worker_id": worker_id,
@@ -475,9 +479,47 @@ class ServingEngine:
         self.autoscaler.events.clear()
         self._recent_latencies.clear()
         self._arrivals_since_sample = 0
+        self.total_arrived = 0
+        self.total_completed = 0
         self.cpu_core_seconds = 0.0
         self.cpu_used_core_seconds = 0.0
         self.instance_seconds = 0.0
+
+    def status(self, window_s: float = 5.0) -> Dict[str, Any]:
+        """NEW: light live snapshot for demo.py's dashboard (per-worker queues, recent batches)."""
+        now = time.time()
+        recent: List[Dict[str, Any]] = []
+        for b in reversed(self.batch_log):
+            if now - b["t"] > window_s:
+                break
+            recent.append(b)
+        slots = sum((b.get("padded_len") or 0) * b["batch_size"] for b in recent)
+        wasted = sum((b.get("padding_frac") or 0.0) * (b.get("padded_len") or 0) * b["batch_size"]
+                     for b in recent)
+        affinity = {c["worker_id"]: c.get("affinity") for c in self.cold_starts}
+        workers = []
+        for w in self.workers.values():
+            b = self.batchers.get(w.worker_id)
+            workers.append({
+                "id": w.worker_id,
+                "threads": w.num_threads,
+                "ready": w.is_ready,
+                "draining": w.is_draining,
+                "queued": b.queue_length if b else 0,
+                "in_flight": w.in_flight_requests,
+                "target_batch": b.current_target_batch_size if b else None,
+                "cores": affinity.get(w.worker_id),
+            })
+        return {
+            "t": now,
+            "arrived": self.total_arrived,
+            "completed": self.total_completed,
+            "recent_p95_ms": round(self._recent_p95(), 1),
+            "recent_batch_size": round(float(np.mean([b["batch_size"] for b in recent])), 2) if recent else None,
+            "recent_padding_frac": round(wasted / slots, 3) if slots else None,
+            "workers": workers,
+            "scaling_events": self.autoscaler.export_events(),
+        }
 
     def export_metrics(self) -> Dict[str, Any]:
         return {
@@ -578,6 +620,13 @@ async def predict(req: PredictRequest):
         raise HTTPException(status_code=504, detail="Request timed out in gateway")
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/status")
+async def status():
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine not initialized")
+    return engine.status()
 
 
 @app.get("/metrics")

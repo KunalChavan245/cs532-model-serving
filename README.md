@@ -90,6 +90,8 @@ Each configuration is repeated 3 times with fresh gateway state; plots show the 
 | `run_experiments.py` | Runs all experiments (`--only`, `--quick`, `--dry-run`, CPU-pool options) |
 | `plot_results.py` | Figures in `results/plots/` |
 | `run_all.sh` | One-command pipeline: profile → experiments → plots |
+| `demo.py` | Live demo with a terminal dashboard (batching, load balancing, autoscaling) |
+| `DEMO.md` | **Demo guide**: setup, talk track, likely questions, backup recording |
 | `unity_job.sbatch` | Slurm job for the UMass Unity cluster |
 | `RUNNING.md` | **Detailed run guide**: where to run, setup, checks, troubleshooting |
 | `CHANGES.md` | Design decisions and fixes made during code review, with measured effects |
@@ -131,6 +133,9 @@ WORKER_CPUS=12-19 GATEWAY_CPUS=0-11 ./run_all.sh full
 ```
 
 Every run line prints `worker cores=...`, reported by each worker process itself, so you can confirm the pinning.
+
+**Live demo:** `python demo.py all` walks through batching, load balancing and autoscaling with a
+live dashboard (~6 min). See **[DEMO.md](DEMO.md)** for the talk track.
 
 ---
 
